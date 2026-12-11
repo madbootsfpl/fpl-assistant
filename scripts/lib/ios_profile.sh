@@ -97,3 +97,29 @@ expiry_verdict() {   # $1 = ISO expiry (may be empty), $2 = optional now epoch
     echo "ok $left $1"
   fi
 }
+
+# ⚠️⚠️ **Matched by the UDID's SHAPE, not by field position** — reads `devicectl list devices` output on
+# stdin so a test can feed it synthetic lines (the release script itself needs a phone; this does not).
+#
+# 🔴 The first version of the caller used `$(NF-3)`, which on a line reading *"iPhone 17 … iPhone 17 Pro
+# Max (iPhone18,2) physical"* picks **"Pro"** — and the install failed with *"The specified device was not
+# found. (Name: Pro)"*. ⭐ *A column index into human-formatted output is a guess about how long a product
+# name is.* Third time a device lookup has been the weak link (ADR-366, the locked device, this).
+paired_iphone_udid() {
+  awk '
+    /available \(paired\)/ && /physical/ && /iPhone/ {
+      for (i = 1; i <= NF; i++)
+        if ($i ~ /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$/ || $i ~ /^[0-9A-Fa-f]{40}$/) { print $i; exit }
+    }'
+}
+
+# ⭐⭐ **Why this is a function and not an `if` in the caller.** A test could only grep the caller for the
+# word "locked", and a mutant that replaced the *condition* while leaving the *message* in place passed
+# every such test. ⚠️ *A test that greps for a string is satisfied by the string, not by the behaviour.*
+# Reads `release_ios.sh` output on stdin, prints one of: `ok` · `locked` · `failed`.
+install_outcome() {
+  local out; out=$(cat)
+  if printf '%s\n' "$out" | grep -q "on the phone"; then echo ok; return 0; fi
+  if printf '%s\n' "$out" | grep -qi "locked"; then echo locked; return 0; fi
+  echo failed
+}

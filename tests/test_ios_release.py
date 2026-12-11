@@ -12,6 +12,7 @@ not**, which is the only reason this file can exist at all.
 from __future__ import annotations
 
 import pathlib
+import re
 
 import pytest
 
@@ -22,6 +23,16 @@ SCRIPT = ROOT / "scripts" / "release_ios.sh"
 @pytest.fixture(scope="module")
 def script() -> str:
     return SCRIPT.read_text()
+
+
+@pytest.fixture(scope="module")
+def script_renew() -> str:
+    return (ROOT / "scripts" / "renew_ios_if_due.sh").read_text()
+
+
+@pytest.fixture(scope="module")
+def script_agent() -> str:
+    return (ROOT / "scripts" / "install_ios_renew_agent.sh").read_text()
 
 
 def _code(script: str) -> str:
@@ -221,3 +232,96 @@ def test_the_closing_warning_reads_the_build_rather_than_quoting_the_policy(scri
     tail = script.split("5. say WHEN it dies")[1]
     assert "profile_expiry mobile/build/ios/iphoneos/Runner.app/embedded.mobileprovision" in tail
     assert "THIS BUILD EXPIRES IN" in tail, "a build with under a day left must say so loudly"
+
+
+# ---- ADR-381: the weekly renewal, scheduled -------------------------------
+
+RENEW = ROOT / "scripts" / "renew_ios_if_due.sh"
+AGENT = ROOT / "scripts" / "install_ios_renew_agent.sh"
+
+_DEVICES = "\n".join([
+    "iPhone 17        A170099A-91BB-40A9-AB55-2CC73531A9CB (UDID)   shutdown   "
+    "iPhone 17 (iPhone18,3)   simulated",
+    # ⚠️⚠️ A simulator shown as **available (paired)**, so the `/physical/` filter is load-bearing. Without
+    # this line a mutant that deleted that filter passed every test — ⭐ *the simulator was being excluded
+    # by "available (paired)", and my test took the credit for it.*
+    "iPhone 18 Pro    27F2143F-C5B9-47D7-AE0E-97685BE92760 (UDID)   available (paired)   "
+    "iPhone 18 Pro (iPhone19,2)   simulated",
+    "Tonys Apple Watch  00008310-0014C2623AA0E01E (UDID)   available (paired)   "
+    "Apple Watch Series 11 (Watch7,18)   physical",
+    "iPhone 17        00008150-000C30122178401C (UDID)   available (paired)   "
+    "iPhone 17 Pro Max (iPhone18,2)   physical",
+])
+
+
+def _outcome(installer_output: str) -> str:
+    import subprocess
+    r = subprocess.run(["bash", "-c", f'source "{LIB}"; install_outcome'],
+                       input=installer_output, capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def _udid(devices: str) -> str:
+    import subprocess
+    r = subprocess.run(["bash", "-c", f'source "{LIB}"; paired_iphone_udid'],
+                       input=devices, capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def test_the_device_lookup_picks_a_udid_and_not_a_product_name():
+    """🔴 The regression. The first version read `$(NF-3)`, which on *"iPhone 17 Pro Max (iPhone18,2)
+    physical"* picks **"Pro"** — and the install died with *"The specified device was not found.
+    (Name: Pro)"*. ⭐ *A column index into human-formatted output is a guess about how long a product name
+    is.*
+    """
+    assert _udid(_DEVICES) == "00008150-000C30122178401C"
+
+
+def test_the_device_lookup_skips_simulators_and_the_watch():
+    # ⚠️ Both appear in `devicectl list devices`; only one of them can run the app.
+    assert "A170099A" not in _udid(_DEVICES), "picked a shut-down simulator"
+    assert "27F2143F" not in _udid(_DEVICES), "picked an AVAILABLE simulator"
+    assert "00008310" not in _udid(_DEVICES), "picked the Apple Watch"
+
+
+def test_the_device_lookup_is_empty_when_no_iphone_is_paired():
+    """⭐ Empty, not an error: the caller treats that as 'notify the owner', which is the whole point of
+    the fallback. A lookup that raised would make a missing phone look like a broken job."""
+    only_watch = _DEVICES.splitlines()[1]
+    assert _udid(only_watch) == ""
+    assert _udid("") == ""
+
+
+def test_the_schedule_reuses_the_release_scripts_own_threshold(script_renew: str) -> None:
+    """⭐⭐ One constant, not two. `IOS_PROFILE_MIN_HOURS` is what `release_ios.sh` purges on, so the
+    scheduler and the script cannot disagree about what 'due' means — ⚠️ *a second threshold here would
+    drift and nobody would notice until the app died on a Saturday.*
+    """
+    assert "IOS_PROFILE_MIN_HOURS" in script_renew
+    assert not re.search(r"-(lt|le|gt|ge)\s+(24|48|72)\b", script_renew), \
+        "a hard-coded hour threshold crept in alongside the shared constant"
+
+
+def test_the_outcome_is_classified_from_the_installers_own_output():
+    """🔴 The commonest failure and the one a human fixes in two seconds (ADR-366 / `CoreDeviceError
+    10003`), so it gets its own message.
+
+    ⚠️⚠️ **This replaces a test that grepped the script for the word "locked".** A mutant that replaced the
+    *condition* while leaving the *message* in place passed it — ⭐ *a test that greps for a string is
+    satisfied by the string, not by the behaviour.* Hence `install_outcome`, which can be driven.
+    """
+    assert _outcome("  ✅ on the phone: MADBOOTS 1.0.0 (50)") == "ok"
+    assert _outcome("The operation failed because the device was still locked.") == "locked"
+    assert _outcome("ERROR: code signing failed") == "failed"
+
+
+def test_a_locked_phone_is_told_to_the_owner_not_just_the_log(script_renew: str) -> None:
+    # ⭐ A scheduled job that cannot complete its work should tell someone, not look healthy.
+    assert "unlock your iPhone" in script_renew
+
+
+def test_the_agent_points_launchd_at_a_script_that_exists(script_agent: str) -> None:
+    # ⚠️ The cross-file contract: a plist naming a moved script fails silently every morning.
+    assert "renew_ios_if_due.sh" in script_agent and RENEW.is_file()
+    assert "/bin/zsh" in script_agent and "-lc" in script_agent, \
+        "launchd's PATH is minimal; the other com.tonysheridan agents use a login shell"
